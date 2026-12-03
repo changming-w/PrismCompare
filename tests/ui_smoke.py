@@ -2,7 +2,7 @@ import os,sys,time,json,tempfile
 from pathlib import Path
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
-from PySide6.QtWidgets import QApplication,QToolButton
+from PySide6.QtWidgets import QApplication,QFileDialog,QToolButton
 from PySide6.QtTest import QTest
 from PySide6.QtCore import Qt,QPoint,QPointF,QEvent,QMimeData,QUrl,QSize
 from PySide6.QtGui import QDragEnterEvent,QDropEvent
@@ -135,11 +135,12 @@ with tempfile.TemporaryDirectory() as t:
         assert handle.pixelColor(10,0).name()==WORKSPACE_BACKGROUND
         w.grab().save(str(out/f'21_{tag}_separator.png'))
         scroll=panel.control_scroll
-        scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
-        app.processEvents()
-        table_bottom=panel.metrics.mapTo(scroll.viewport(),panel.metrics.rect().bottomLeft()).y()
-        assert table_bottom<scroll.viewport().height(), (tag,table_bottom,scroll.viewport().height(),scroll.widget().height(),scroll.verticalScrollBar().maximum(),scroll.verticalScrollBar().value())
-        scroll.verticalScrollBar().setValue(0)
+        scrollbar=scroll.verticalScrollBar()
+        def metrics_reachable():
+            scrollbar.setValue(scrollbar.maximum())
+            return panel.metrics.mapTo(scroll.viewport(),panel.metrics.rect().bottomLeft()).y()<scroll.viewport().height()
+        wait(metrics_reachable)
+        scrollbar.setValue(0)
     w.resize(old_size);app.processEvents()
     w.theme_combo.setCurrentText('浅色')
     w.show_details.setChecked(False)
@@ -158,8 +159,50 @@ with tempfile.TemporaryDirectory() as t:
     focus.fit.click();app.processEvents();assert w.panes[0].image.fit_mode and w.workspace.geometry()==rect
     w.grab().save(str(out/'15_focus_zoom.png'))
     QTest.mouseMove(w.panes[0].image.viewport(),w.panes[0].image.viewport().rect().center());wait(lambda:not focus.bar.isVisible())
+    initial=list(w.display_paths)
+    initial_row=w.table.currentIndex().row()
+    direction=1 if w.image_group_row(1) is not None else -1
+    nav=focus.navigation
+    assert not any(button.isVisible() for button in nav.buttons.values())
+    QTest.mouseMove(nav.edges[direction],nav.edges[direction].rect().center())
+    wait(lambda:nav.buttons[direction].isVisible())
+    w.grab().save(str(out/'24_focus_navigation.png'))
+    QTest.mouseClick(nav.buttons[direction],Qt.MouseButton.LeftButton)
+    wait(lambda:w.bundle and w.bundle['kind']=='image' and w.preview_id is None and w.display_paths!=initial)
+    QTest.mouseMove(nav.edges[-direction],nav.edges[-direction].rect().center())
+    wait(lambda:nav.buttons[-direction].isVisible())
+    QTest.mouseClick(nav.buttons[-direction],Qt.MouseButton.LeftButton)
+    wait(lambda:w.bundle and w.preview_id is None and w.display_paths==initial)
+    QTest.mouseMove(center,center.rect().center())
+    wait(lambda:not any(button.isVisible() for button in nav.buttons.values()))
     QTest.keyClick(w,Qt.Key.Key_Escape);app.processEvents()
     assert not w.focus_active and w.command_toolbar.isVisible() and w.workspace.gap==w.workspace.DIVIDER_WIDTH
+
+    def exercise_fullscreen(dialog):
+        dialog.setModal(True)
+        dialog.showFullScreen()
+        app.processEvents()
+        navigation=dialog.navigation
+        assert not any(button.isVisible() for button in navigation.buttons.values())
+        QTest.mouseMove(dialog.view.viewport(),dialog.view.viewport().rect().center())
+        edge=navigation.edges[direction]
+        QTest.mouseMove(edge,edge.rect().center())
+        QApplication.sendEvent(edge,QEvent(QEvent.Type.Enter))
+        wait(lambda:navigation.buttons[direction].isVisible())
+        dialog.grab().save(str(out/'25_fullscreen_navigation.png'))
+        dialog.buttons[1].click()
+        assert dialog.current==1
+        QTest.mouseClick(navigation.buttons[direction],Qt.MouseButton.LeftButton)
+        wait(lambda:dialog.images[0] and dialog.images[0]['path']!=initial[0] and w.preview_id is None)
+        assert dialog.current==1 and dialog.isFullScreen()
+        edge=navigation.edges[-direction]
+        QTest.mouseMove(edge,edge.rect().center())
+        QApplication.sendEvent(edge,QEvent(QEvent.Type.Enter))
+        wait(lambda:navigation.buttons[-direction].isVisible())
+        QTest.mouseClick(navigation.buttons[-direction],Qt.MouseButton.LeftButton)
+        wait(lambda:dialog.images[0]['path']==initial[0] and w.preview_id is None)
+        assert w.table.currentIndex().row()==initial_row
+        dialog.reject()
 
     saved_paths=[e.text() for e in w.path_edits];saved_threshold=w.threshold.value();height_before=w.image_split.height()
     w.settings_toggle.click();app.processEvents()
@@ -367,9 +410,14 @@ with tempfile.TemporaryDirectory() as t:
             QApplication.sendEvent(widget,event)
             assert event.isAccepted()
     drop_file(fresh.path_edits[0],before[0])
-    assert fresh.path_edits[0].text()==before[0] and fresh.bundle is None
+    wait(lambda:fresh.bundle and fresh.preview_id is None)
+    assert fresh.active_count()==1 and fresh.display_paths==[before[0]]
+    assert fresh.panes[0].image.isVisible() and not fresh.panes[1].isVisible()
+    assert not fresh.details.isVisible()
+    fresh.grab().save(str(out/'19_single_image_preview.png'))
     drop_file(fresh,f'{before[1]}')
     wait(lambda:fresh.bundle and fresh.preview_id is None)
+    assert fresh.active_count()==2 and fresh.display_paths==before
     third=str(root/'C'/'01_color_study.png')
     drop_file(fresh.panes[0].image.viewport(),third)
     wait(lambda:fresh.bundle and len(fresh.bundle['images'])==3 and fresh.preview_id is None)
@@ -390,6 +438,22 @@ with tempfile.TemporaryDirectory() as t:
     assert fresh.bundle is None and not fresh.rows and not any(edit.text() for edit in fresh.path_edits)
     assert all(Path(path).is_file() for path in [*before,third])
     fresh.open_history(single_history)
+    wait(lambda:fresh.bundle and fresh.preview_id is None)
+    assert fresh.active_count()==1 and fresh.display_paths==[third]
+    fresh.search.setText('other-folder-filter')
+    with patch.object(QFileDialog,'getOpenFileNames',return_value=([before[0]],'')):
+        fresh.toolbar_actions['打开文件'].trigger()
+    wait(lambda:fresh.bundle and fresh.preview_id is None)
+    assert fresh.active_count()==1 and fresh.display_paths==[before[0]]
+    fresh.search.clear()
+    fresh.count.setCurrentText('2')
+    with patch.object(QFileDialog,'getOpenFileName',return_value=(before[1],'')):
+        fresh.choose_source(0)
+    wait(lambda:fresh.bundle and fresh.preview_id is None)
+    assert fresh.active_count()==1 and fresh.display_paths==[before[1]]
+    fresh.count.setCurrentText('2')
+    fresh.path_edits[0].setText(f'"{third}"')
+    QTest.keyClick(fresh.path_edits[0],Qt.Key.Key_Return)
     wait(lambda:fresh.bundle and fresh.preview_id is None)
     assert fresh.active_count()==1 and fresh.display_paths==[third]
     fresh.close();wait(lambda:not fresh.pool.activeThreadCount() and not fresh.thumb_pool.activeThreadCount())
@@ -469,6 +533,14 @@ with tempfile.TemporaryDirectory() as t:
     assert folders.detail_dock.window.isVisible()
     folders.close();wait(lambda:not folders.pool.activeThreadCount() and not folders.thumb_pool.activeThreadCount())
     assert not folders.detail_dock.window.isVisible()
+    w.set_paths([str(root/'A'),str(root/'B')],True)
+    wait(lambda:w.bundle and w.preview_id is None and all(w.bundle['images']))
+    initial=list(w.display_paths)
+    initial_row=w.table.currentIndex().row()
+    direction=1 if w.image_group_row(1) is not None else -1
+    with patch('fullscreen.FullscreenImages.exec',side_effect=lambda:exercise_fullscreen(w.fullscreen_viewer)):
+        w.fullscreen_images()
+    assert w.fullscreen_viewer is None
     (out/'ui_results.json').write_text(json.dumps({'ok':True,'checks':['hover sidebar and pin persistence','two-character vector icon toolbar','rotation preserves raw pixels and metrics','rotated pixel coordinates','fit width and Explorer command','4 folder thumbnails','crosshair and native pixel grids','bottom difference and metrics','inspector threshold and zoom','swap two and three sources','swap folders preserves selected relative path','overlay histogram show/hide without layout change','Y/RGB/HSV histograms','threshold red/blue','10bit storage','pixel zoom','missing source/baseline','4-way aligned text','latest selection wins','3-way files','2-way files','wipe']},indent=2))
     w.close();wait(lambda:not w.pool.activeThreadCount() and not w.thumb_pool.activeThreadCount())
 print('UI SMOKE PASSED',flush=True)

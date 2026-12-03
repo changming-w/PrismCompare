@@ -126,7 +126,7 @@ def file_entry(paths):
     for p in paths:
         if not Path(p).is_file(): raise ValueError(f'文件不存在：{p}')
         sizes.append(Path(p).stat().st_size)
-    return Entry(' ↔ '.join(Path(p).name for p in paths),list(paths),sizes,'待校验')
+    return Entry(' ↔ '.join(Path(p).name for p in paths),list(paths),sizes,'单源浏览' if len(paths)==1 else '待校验')
 
 def read_image(path, cancel=None):
     checkpoint(cancel)

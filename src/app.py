@@ -3,7 +3,7 @@ import csv,json,os,sys,threading,traceback,subprocess,tempfile,hashlib
 from collections import OrderedDict
 from pathlib import Path
 import cv2,numpy as np
-from PySide6.QtCore import Qt,QObject,Signal,QRunnable,QThreadPool,QSortFilterProxyModel,QTimer,QSettings,QUrl,QEvent
+from PySide6.QtCore import Qt,QObject,Signal,QRunnable,QThreadPool,QSortFilterProxyModel,QTimer,QSettings,QUrl,QEvent,QPoint
 from PySide6.QtGui import QPixmap,QImage,QShortcut,QKeySequence,QDesktopServices,QTextCursor,QColor,QIcon,QFontDatabase,QFont,QAction,QActionGroup
 from PySide6.QtWidgets import QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QLineEdit,QComboBox,QCheckBox,QDoubleSpinBox,QSlider,QFrame,QSplitter,QTableView,QAbstractItemView,QHeaderView,QFileDialog,QMessageBox,QStyleFactory,QMenu,QToolButton
 from core import rethreshold_bundle,ImageCache,Entry,Cancelled,checkpoint,scan_folders,file_entry,IMAGE_EXTS,image_bundle,text_bundle,read_image,display_rgb
@@ -11,7 +11,7 @@ from widgets import SettingsToggle,ComparePane,PaneArea,FileModel,ThumbDelegate,
 from details import DetailPanel
 from detail_dock import ComparisonSplitter,DetailDock
 
-APP_VERSION='0.1.22'
+APP_VERSION='0.1.25'
 FOLDER_PAIRING={'auto':'自动配对','name':'文件名匹配','name_order':'名称顺序','time_order':'时间顺序'}
 
 def setup_fonts(app):
@@ -61,6 +61,7 @@ class Window(QMainWindow):
         self.selection_timer=QTimer(self);self.selection_timer.setSingleShot(True);self.selection_timer.setInterval(110);self.selection_timer.timeout.connect(self.load_selected)
         self.hover_timer=QTimer(self);self.hover_timer.setSingleShot(True);self.hover_timer.setInterval(75);self.hover_timer.timeout.connect(self.follow_hover_target)
         self.hover_target=None
+        self.fullscreen_viewer=None
         self.build_ui();self.update_view_controls();self.shortcuts();self.configure_count();self.init_sidebar();self.restore_settings();self.restoring_settings=False;self.show_details.setChecked(self.two_image_details if self.active_count()==2 else False);self.build_menus();self.build_toolbar();self.apply_theme()
         QApplication.instance().installEventFilter(self)
         QApplication.styleHints().colorSchemeChanged.connect(self.apply_theme)
@@ -367,7 +368,7 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
         else:p,_=QFileDialog.getOpenFileName(self,'选择文件',self.path_edits[i].text())
         if p:
             self.path_edits[i].setText(p)
-            if self.mode.currentIndex()==0:self.compare()
+            self.compare()
     def remove_source(self,index):
         paths=[edit.text().strip().strip('"') for edit in self.path_edits[:self.active_count()]]
         if not 0<=index<len(paths) or not paths[index]:return
@@ -392,7 +393,7 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
             self.clear_results(message)
             self.statusBar().showMessage(message)
     def open_files(self):
-        files,_=QFileDialog.getOpenFileNames(self,'选择 2–4 个文件（图片、文档、代码均可）')
+        files,_=QFileDialog.getOpenFileNames(self,'选择 1–4 个文件（图片、文档、代码均可）')
         if files:self.set_paths(files,False)
     def new_comparison_window(self):
         window=Window()
@@ -400,6 +401,10 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
         if not hasattr(app,'comparison_windows'):app.comparison_windows=set()
         app.comparison_windows.add(window)
         if hasattr(self,'shell_register'):self.shell_register(window)
+        available=self.screen().availableGeometry()
+        origin=self.frameGeometry().topLeft()+QPoint(28,28)
+        window.move(min(max(available.left(),origin.x()),max(available.left(),available.right()-window.width()+1)),
+                    min(max(available.top(),origin.y()),max(available.top(),available.bottom()-window.height()+1)))
         window.show()
         return window
     def add_folder(self):
@@ -414,10 +419,11 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
         self.path_edits[empty].setText(p)
         self.compare()
     def set_paths(self,paths,folders):
+        if not paths:return
         if len(paths)>4:QMessageBox.warning(self,'数量限制','一次最多比较 4 个文件或文件夹。');return
-        self.mode.setCurrentIndex(0 if folders else 1);self.count.setCurrentText(str(max(1 if folders else 2,len(paths))))
+        self.mode.setCurrentIndex(0 if folders else 1);self.count.setCurrentText(str(len(paths)))
         for i,e in enumerate(self.path_edits):e.setText(str(paths[i]) if i<len(paths) else '')
-        if len(paths)>=2 or (paths and folders):self.compare()
+        self.compare()
     def eventFilter(self,widget,event):
         kind=event.type()
         if kind not in (QEvent.Type.DragEnter,QEvent.Type.DragMove,QEvent.Type.Drop):
@@ -463,11 +469,6 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
                 return
             paths=current+paths
         self.set_paths(paths,folders)
-        if len(paths)==1 and not folders:
-            self.cancel_work()
-            message='已加入来源 A，再拖入一个来源即可比较。'
-            self.clear_results(message)
-            self.statusBar().showMessage(message)
     def submit(self,fn,kind,staged=False):
         self.serial+=1;ident=self.serial;event=threading.Event();job=Task(ident,fn,event);self.jobs[ident]=(job,event,kind)
         if staged:job.fn=lambda cancel,progress:fn(cancel,lambda result:job.signals.partial.emit(ident,result))
@@ -518,13 +519,13 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
     def compare(self,*_,restore_name=None,restore_path=None):
         paths=[e.text().strip().strip('"') for e in self.path_edits[:self.active_count()]]
         folders=self.mode.currentIndex()==0
-        if folders and any(paths) and not all(paths):
+        if any(paths) and not all(paths):
             baseline_path=paths[self.baseline.currentIndex()]
             paths=[path for path in paths if path]
             self.count.setCurrentText(str(len(paths)))
             for i,edit in enumerate(self.path_edits):edit.setText(paths[i] if i<len(paths) else '')
             self.baseline.setCurrentIndex(paths.index(baseline_path) if baseline_path else 0)
-        if not all(paths):QMessageBox.information(self,'选择来源','请先填写当前所有 A–D 来源；或减少比较数量。');return
+        if not any(paths):QMessageBox.information(self,'选择来源','请先选择文件或文件夹。');return
         self.restore_row_name=restore_name;self.restore_row_path=restore_path;self.image_cache.clear()
         keep_details=self.details.isVisible()
         self.cancel_work();self.clear_results('正在载入…',keep_details=keep_details);self.generation+=1;self.thumb_cache.clear();self.thumb_pending.clear();self.thumb_fail.clear()
@@ -552,6 +553,9 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
                             row=i
                             break
                 self.table.selectRow(row)
+                if self.mode.currentIndex()==1 and self.active_count()==1:
+                    self.selection_timer.stop()
+                    self.load_entry(self.rows[0])
             else:
                 for p in self.panes:p.message('没有可比较的文件')
                 self.detail_dock.set_visible(False)
@@ -588,10 +592,13 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
         self.table.viewport().update()
     def update_counter(self):
         row=self.table.currentIndex().row();self.counter.setText(f'{row+1 if row>=0 else 0} / {self.proxy.rowCount():,} 项  ·  总计 {len(self.rows):,}'+(f'  ·  缩略图 {len(self.thumb_completed):,}/{len(self.thumb_paths):,}'+(f'，失败 {len(self.thumb_fail)}' if self.thumb_fail else '') if self.thumb_paths else ''))
+        if self.focus_active and hasattr(self,'focus_controls'):self.focus_controls.update_navigation()
+        if self.fullscreen_viewer is not None:
+            self.fullscreen_viewer.navigation.update(self.image_group_row(-1) is not None,self.image_group_row(1) is not None)
     def load_selected(self):
         index=self.table.currentIndex()
-        if not index.isValid():return
-        entry=index.data(Qt.ItemDataRole.UserRole)
+        if index.isValid():self.load_entry(index.data(Qt.ItemDataRole.UserRole))
+    def load_entry(self,entry):
         if entry is self.current_entry and self.bundle:return
         self.debounce.stop();self.threshold_timer.stop();self.hover_timer.stop();self.thumb_sources.clear()
         self.details.clear_result()
@@ -613,9 +620,16 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
         if not self.bundle or self.bundle['kind']!='image':return
         from fullscreen import FullscreenImages
         if not any(self.bundle['images']):return
-        pixmaps=[self.panes[i].image.item.pixmap() if item else None for i,item in enumerate(self.bundle['images'])]
-        dialog=FullscreenImages(self.bundle['images'],self.baseline.currentIndex() if index is None else index,self,pixmaps=pixmaps)
-        dialog.exec()
+        dialog=FullscreenImages(self.bundle['images'],self.baseline.currentIndex() if index is None else index,self,
+                                pixmaps=self.fullscreen_pixmaps(),navigate=self.navigate_images)
+        self.fullscreen_viewer=dialog
+        self.update_counter()
+        try:dialog.exec()
+        finally:
+            self.fullscreen_viewer=None
+            dialog.deleteLater()
+    def fullscreen_pixmaps(self):
+        return [self.panes[i].image.item.pixmap() if item else None for i,item in enumerate(self.bundle['images'])]
     def schedule_refresh(self,*_):
         if self.current_entry:self.debounce.start()
     def units_changed(self,*_):
@@ -650,11 +664,17 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
                 if b['images'][i]:p.set_image(b['images'][i],self.hist_mode.currentText(),self.log_hist.isChecked())
                 else:p.message(b['errors'][i])
             self.render_images();self.hist_changed()
+            if self.fullscreen_viewer is not None:
+                self.fullscreen_viewer.set_group(b['images'],self.fullscreen_pixmaps())
             complete=all(b['images']);results=[r for r in b['comparisons'] if r]
             if n>1 and complete and len(results)==n-1 and all(r.get('equal',False) for r in results):self.update_status('像素相同')
             elif complete and any(not r.get('compatible',False) or not r.get('equal',False) for r in results):self.update_status('像素不同')
-            self.statusBar().showMessage('图片 · 适应模式拖动换位 · 放大后拖动平移，Alt+拖动换位 · 悬停跟随比较')
+            if n==1 and self.mode.currentIndex()==1 and complete:
+                self.statusBar().showMessage('单图预览 · 拖入另一张图片即可比对')
+            else:
+                self.statusBar().showMessage('图片 · 适应模式拖动换位 · 放大后拖动平移，Alt+拖动换位 · 悬停跟随比较')
         else:
+            if self.fullscreen_viewer is not None:self.fullscreen_viewer.reject()
             for i,p in enumerate(self.panes[:n]):
                 if b['texts'][i]:p.set_text(b['columns'][i],b['texts'][i]['note'])
                 else:p.message(b['errors'][i])
@@ -851,7 +871,23 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
     def navigate(self,delta):
         n=self.proxy.rowCount()
         if not n:return
-        row=self.table.currentIndex().row();row=max(0,min(n-1,row+delta));self.table.selectRow(row);self.table.scrollTo(self.proxy.index(row,0));self.update_counter()
+        row=max(0,min(n-1,self.table.currentIndex().row()+delta))
+        self.select_group(row)
+    def image_group_row(self,delta):
+        start=self.table.currentIndex().row()
+        end=self.proxy.rowCount() if delta>0 else -1
+        for row in range(start+delta,end,delta):
+            entry=self.proxy.index(row,0).data(Qt.ItemDataRole.UserRole)
+            paths=[path for path in entry.paths if path]
+            if paths and all(Path(path).suffix.lower() in IMAGE_EXTS for path in paths):return row
+        return None
+    def navigate_images(self,delta):
+        row=self.image_group_row(delta)
+        if row is not None:self.select_group(row)
+    def select_group(self,row):
+        self.table.selectRow(row)
+        self.table.scrollTo(self.proxy.index(row,0))
+        self.update_counter()
     def jump_diff(self,delta):
         if self.bundle and self.bundle['kind']=='text' and self.bundle['diff_rows']:
             rows=self.bundle['diff_rows'];self.diff_position=(self.diff_position+delta)%len(rows);line=rows[self.diff_position]
@@ -946,7 +982,7 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
         target=Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'PrismCompare'/'demo';create_demo(target);self.count.setCurrentText('4');self.set_paths([str(target/chr(65+i)) for i in range(4)],True)
     def help(self):
         QMessageBox.information(self,'Prism Compare · 使用说明',
-            '拖入 1 个文件夹即可浏览，或添加最多 4 个来源进行比较。侧边栏可切换文件名匹配、名称顺序、修改时间顺序。\n\n'
+            '打开或拖入 1 个文件或文件夹即可浏览，添加第 2 个来源即可比较，最多 4 个。侧边栏可切换文件名匹配、名称顺序、修改时间顺序。\n\n'
             '图片：滚轮缩放，拖动平移；F 适应窗口，1 原始像素。\nAlt+← / → 上一项 / 下一项；F7 / Shift+F7 下一处 / 上一处差异。\nCtrl+B 显隐列表，F10 全屏查看，Esc 停止后台任务。\n\n'
             '红蓝差异：最大通道绝对差超过阈值为红，非零但阈值内为蓝，相同为黑。\n阈值单位可选 8bit / 10bit / 16bit，指标来自原尺寸图片。\n16bit PNG 若存储 v10<<6，请选“10bit 左移6位”。\nY′ 为加权码值，不是屏幕亮度 nit；直方图使用全图像素。\n\n'
             '文本/代码：对齐行并高亮；DOCX/PDF/XLSX 仅比较提取的文字/值/公式。\n不比较文档排版，不执行 OCR、宏或脚本。旧 DOC/XLS 请先转换格式。\nGIF 仅第一帧。图片不做色彩管理或 HDR 显示映射。\n\n'
