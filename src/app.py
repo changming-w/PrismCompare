@@ -11,7 +11,7 @@ from widgets import SettingsToggle,ComparePane,PaneArea,FileModel,ThumbDelegate,
 from details import DetailPanel
 from detail_dock import ComparisonSplitter,DetailDock
 
-APP_VERSION='0.1.25'
+APP_VERSION='0.1.26'
 FOLDER_PAIRING={'auto':'自动配对','name':'文件名匹配','name_order':'名称顺序','time_order':'时间顺序'}
 
 def setup_fonts(app):
@@ -988,21 +988,51 @@ QLabel#sourceBadge {{ font-weight: 700; border-radius: 4px; }}
             '文本/代码：对齐行并高亮；DOCX/PDF/XLSX 仅比较提取的文字/值/公式。\n不比较文档排版，不执行 OCR、宏或脚本。旧 DOC/XLS 请先转换格式。\nGIF 仅第一帧。图片不做色彩管理或 HDR 显示映射。\n\n'
             '默认文件夹扫描不读取内容，大小相同仅标记“待校验”。\n勾选 SHA-256 可完整读取精确比较。所有来源只读。\n大文本超过 80 万字符/12000 行、PDF 超过 200 页时会明确标注截断。')
     def closeEvent(self,event):
-        self.closing=True
-        self.detail_dock.set_visible(False)
-        if hasattr(self,'shell_shutdown'):self.shell_shutdown()
-        self.cancel_work();self.generation+=1
-        for job,_,_ in self.thumb_jobs.values():job.cancel.set()
-        self.pool.clear();self.thumb_pool.clear()
+        app=QApplication.instance()
+        if not self.closing:
+            self.closing=True
+            self.detail_dock.set_visible(False)
+            if hasattr(self,'shell_shutdown'):self.shell_shutdown()
+            self.cancel_work();self.generation+=1
+            self.pool.clear();self.thumb_pool.clear()
+            self.save_preferences()
+            shutdown=getattr(app,'prism_shutdown',None)
+            if shutdown is not None:shutdown.request()
         if self.pool.activeThreadCount() or self.thumb_pool.activeThreadCount():
             event.ignore();self.hide();QTimer.singleShot(200,self.close);return
-        self.save_preferences()
-        windows=getattr(QApplication.instance(),'comparison_windows',None)
+        windows=getattr(app,'comparison_windows',None)
         if windows is not None:windows.discard(self)
         event.accept()
 
+class ApplicationShutdown(QObject):
+    def __init__(self,app):
+        super().__init__(app)
+        self.app=app
+        self.app.setQuitOnLastWindowClosed(False)
+        self.deadline=None
+
+    def windows(self):
+        return [widget for widget in self.app.topLevelWidgets() if isinstance(widget,Window)]
+
+    def request(self):
+        if self.deadline is not None or any(not window.closing for window in self.windows()):return
+        # An OS-level read on a disconnected share may never return to a worker's
+        # cancellation checkpoint. Bound the lifetime only after all windows close.
+        self.deadline=threading.Timer(4,os._exit,args=(0,))
+        self.deadline.daemon=True
+        self.deadline.start()
+        QTimer.singleShot(0,self.finish_when_idle)
+
+    def finish_when_idle(self):
+        pools=[pool for window in self.windows() for pool in (window.pool,window.thumb_pool)]
+        pools.append(QThreadPool.globalInstance())
+        if any(pool.activeThreadCount() for pool in pools):
+            QTimer.singleShot(100,self.finish_when_idle)
+        else:self.app.quit()
+
 def main():
     app=QApplication(sys.argv);setup_fonts(app);app.setApplicationName('Prism Compare');app.setStyle('windowsvista' if 'windowsvista' in QStyleFactory.keys() else 'Fusion')
+    app.prism_shutdown=ApplicationShutdown(app)
     asset=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parents[1]))/'assets'/'prism.png'
     if asset.exists():app.setWindowIcon(QIcon(str(asset)))
     def exception_hook(kind,value,tb):
